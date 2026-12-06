@@ -149,6 +149,23 @@ function Kill-ProcessSafe {
     return $false
 }
 
+function Restart-ExplorerSafe {
+    # Stop Explorer and let Windows relaunch it itself as the normal
+    # (non-elevated) desktop shell. Starting explorer.exe by hand from this
+    # elevated window can leave the desktop black with only a wallpaper.
+    try {
+        Stop-Process -Name explorer -Force -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 500
+        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2; return $true }
+    }
+    return $false
+}
+
 function Find-StartMenuConfigPath {
     $packagesPath = "$env:LOCALAPPDATA\Packages"
     if (Test-Path $packagesPath) {
@@ -1163,13 +1180,9 @@ if ($taskbarPins) {
 # Restart Explorer only if changes were made
 if ($explorerRestartNeeded) {
     Log "  restarting Explorer to apply changes..." "Gray"
-    try {
-        Stop-Process -Name explorer -Force -ErrorAction Stop
-        Start-Sleep -Seconds 2
-        Start-Process explorer -ErrorAction Stop
-        Start-Sleep -Seconds 3
+    if (Restart-ExplorerSafe) {
         Log "  Explorer restarted and stabilized" "Green"
-    } catch {
+    } else {
         Log "  Explorer restart failed (changes may apply on next login)" "Yellow"
     }
 } else {
@@ -1411,12 +1424,11 @@ if ($lnkPins) {
         ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue; Log "  removed taskbar pin: $($_.BaseName)" "Green"; $unpinnedAny = $true }
 }
 if ($unpinnedAny) {
-    try {
-        Stop-Process -Name explorer -Force -ErrorAction Stop
-        Start-Sleep -Seconds 2
-        Start-Process explorer -ErrorAction Stop
+    if (Restart-ExplorerSafe) {
         Log "  Explorer restarted to refresh the taskbar" "Gray"
-    } catch {}
+    } else {
+        Log "  Explorer did not come back by itself - press Ctrl+Shift+Esc, Run new task, explorer.exe" "Yellow"
+    }
 }
 
 # Remove all extra taskbar pins (keep only Brave, File Explorer, and PowerShell Admin)
