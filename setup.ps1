@@ -149,23 +149,6 @@ function Kill-ProcessSafe {
     return $false
 }
 
-function Restart-ExplorerSafe {
-    # Stop Explorer and let Windows relaunch it itself as the normal
-    # (non-elevated) desktop shell. Starting explorer.exe by hand from this
-    # elevated window can leave the desktop black with only a wallpaper.
-    try {
-        Stop-Process -Name explorer -Force -ErrorAction Stop
-    } catch {
-        return $false
-    }
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline) {
-        Start-Sleep -Milliseconds 500
-        if (Get-Process -Name explorer -ErrorAction SilentlyContinue) { Start-Sleep -Seconds 2; return $true }
-    }
-    return $false
-}
-
 function Find-StartMenuConfigPath {
     $packagesPath = "$env:LOCALAPPDATA\Packages"
     if (Test-Path $packagesPath) {
@@ -1122,10 +1105,6 @@ foreach ($svcName in @("wuauserv", "UsoSvc")) {
     }
 }
 
-# The Update Medic service re-enables Windows Update; it's protected, so go
-# through the registry and treat failure as harmless.
-$null = SetReg "HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc" "Start" 4 "DWord" "Update Medic service disabled" -Quiet
-
 foreach ($taskPath in @("\Microsoft\Windows\UpdateOrchestrator\", "\Microsoft\Windows\WindowsUpdate\")) {
     try {
         $tasks = @(Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' })
@@ -1177,14 +1156,10 @@ if ($taskbarPins) {
     }
 }
 
-# Restart Explorer only if changes were made
+# Explorer is deliberately NOT restarted: on a remote VPS a failed restart
+# leaves a black screen. Desktop/taskbar tweaks show up at the next sign-in.
 if ($explorerRestartNeeded) {
-    Log "  restarting Explorer to apply changes..." "Gray"
-    if (Restart-ExplorerSafe) {
-        Log "  Explorer restarted and stabilized" "Green"
-    } else {
-        Log "  Explorer restart failed (changes may apply on next login)" "Yellow"
-    }
+    Log "  some desktop changes appear after you sign out and back in" "Gray"
 } else {
     Log "  no Explorer changes needed" "Gray"
 }
@@ -1251,7 +1226,7 @@ if ($usaRestartNeeded) {
 }
 
 # -------------------------------------------------------
-# 7. Keep Google Drive running (restarts it within a minute if it ever exits)
+# 7. Keep Google Drive running (restarts it within a couple of minutes if it ever exits)
 # -------------------------------------------------------
 Log "`n=== Keeping Google Drive running ===" "Cyan"
 try {
@@ -1260,6 +1235,11 @@ try {
     $gdScript = Join-Path $gdDir "keep-gdrive.ps1"
     @'
 if (Get-Process -Name GoogleDriveFS -ErrorAction SilentlyContinue) { exit }
+# Never act during sign-in or early boot: wait for a settled desktop first.
+$up = (Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+if ($up.TotalMinutes -lt 5) { exit }
+if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { exit }
+if (Get-Process -Name runonce, userinit, LogonUI -ErrorAction SilentlyContinue) { exit }
 $roots = @("$env:ProgramFiles\Google\Drive File Stream", "${env:ProgramFiles(x86)}\Google\Drive File Stream")
 $exe = $null
 foreach ($r in $roots) {
@@ -1274,20 +1254,18 @@ if ($exe) { Start-Process -FilePath $exe }
     $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $conhost = "$env:SystemRoot\System32\conhost.exe"
     if (Test-Path $conhost) {
-        # conhost --headless runs the check with no console window flashing every minute
+        # conhost --headless runs the check with no console window flashing
         $gdAction = New-ScheduledTaskAction -Execute $conhost -Argument "--headless `"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$gdScript`""
     } else {
         $gdAction = New-ScheduledTaskAction -Execute $psExe -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$gdScript`""
     }
     $gdTriggers = @(
-        (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"),
-        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1))
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 2))
     )
     $gdPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
     $gdSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
     Register-ScheduledTask -TaskName "KeepGoogleDriveRunning" -Action $gdAction -Trigger $gdTriggers -Principal $gdPrincipal -Settings $gdSettings -Force -ErrorAction Stop | Out-Null
-    Start-ScheduledTask -TaskName "KeepGoogleDriveRunning" -ErrorAction SilentlyContinue
-    Log "  applied: Google Drive watchdog task (checks every minute, restarts it if closed)" "Green"
+    Log "  applied: Google Drive watchdog task (checks every 2 minutes, never during sign-in, restarts it if closed)" "Green"
 } catch {
     Log "  FAILED to set up Google Drive watchdog: $($_.Exception.Message)" "Yellow"
 }
@@ -1424,11 +1402,7 @@ if ($lnkPins) {
         ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue; Log "  removed taskbar pin: $($_.BaseName)" "Green"; $unpinnedAny = $true }
 }
 if ($unpinnedAny) {
-    if (Restart-ExplorerSafe) {
-        Log "  Explorer restarted to refresh the taskbar" "Gray"
-    } else {
-        Log "  Explorer did not come back by itself - press Ctrl+Shift+Esc, Run new task, explorer.exe" "Yellow"
-    }
+    Log "  taskbar pins removed (Explorer is not restarted; the taskbar refreshes by itself or at next sign-in)" "Gray"
 }
 
 # Remove all extra taskbar pins (keep only Brave, File Explorer, and PowerShell Admin)
