@@ -1280,6 +1280,29 @@ if ($exe) { Start-Process -FilePath $exe }
 }
 
 # -------------------------------------------------------
+# 8. Keep Surfshark from running (stops it every 15 minutes, as SYSTEM)
+# -------------------------------------------------------
+Log "`n=== Stopping Surfshark every 15 minutes ===" "Cyan"
+try {
+    $ssDir = Join-Path $env:ProgramData "winsetup"
+    New-Item -ItemType Directory -Path $ssDir -Force | Out-Null
+    $ssScript = Join-Path $ssDir "kill-surfshark.ps1"
+    @'
+Get-Process | Where-Object { $_.ProcessName -like '*Surfshark*' } | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Service | Where-Object { $_.Name -like '*Surfshark*' -and $_.Status -eq 'Running' } | Stop-Service -Force -ErrorAction SilentlyContinue
+'@ | Set-Content -Path $ssScript -Encoding UTF8
+
+    $ssAction = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$ssScript`""
+    $ssTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
+    $ssPrincipal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+    $ssSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    Register-ScheduledTask -TaskName "KillSurfsharkEvery15Min" -Action $ssAction -Trigger $ssTrigger -Principal $ssPrincipal -Settings $ssSettings -Force -ErrorAction Stop | Out-Null
+    Log "  applied: Surfshark kill task (every 15 minutes, runs as SYSTEM)" "Green"
+} catch {
+    Log "  FAILED to set up Surfshark kill task: $($_.Exception.Message)" "Yellow"
+}
+
+# -------------------------------------------------------
 Log "`n=== All done! Log saved to: $LogFile ===" "Cyan"
 
 # Launch only newly installed apps (skip on re-runs / -NoLaunch)
