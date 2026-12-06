@@ -128,6 +128,8 @@ function SetReg {
 
 function Kill-ProcessSafe {
     param([string]$processName, [int]$maxRetries = 3)
+    # Google Drive must never be terminated by this script.
+    if ($processName -match '^(GoogleDriveFS|GoogleDrive|GoogleDriveFSHelper)$') { return $false }
     $retries = 0
     while ($retries -lt $maxRetries) {
         try {
@@ -210,26 +212,33 @@ function Find-AppPath {
 }
 
 function Find-PythonExe {
-    # Check common paths first (real installations)
-    $commonPaths = @(
+    # Always returns a real python.exe FILE (never a folder) or $null.
+    $roots = @(
         "$env:LOCALAPPDATA\Programs\Python",
         "$env:ProgramFiles\Python*",
-        "$env:ProgramFiles (x86)\Python*",
+        "${env:ProgramFiles(x86)}\Python*",
         "C:\Python*"
     )
-    
-    foreach ($path in $commonPaths) {
-        if ($path -like "*\*") {
-            $found = Get-Item $path -ErrorAction SilentlyContinue | Get-ChildItem -Include "python.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
-            if ($found) { return $found }
+
+    foreach ($root in $roots) {
+        foreach ($dir in @(Get-Item -Path $root -ErrorAction SilentlyContinue)) {
+            if (-not $dir.PSIsContainer) { continue }
+            $hit = Get-ChildItem -LiteralPath $dir.FullName -Filter "python.exe" -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -notmatch '\\WindowsApps\\' } |
+                Select-Object -First 1
+            if ($hit) { return $hit.FullName }
         }
     }
-    
-    # Last resort: check PATH (may be WindowsApps link, but better than nothing)
-    $pythonCmd = Get-Command python -ErrorAction SilentlyContinue
+
+    # Last resort: python on PATH, skipping the Store stub in WindowsApps.
+    $pythonCmd = Get-Command python.exe -ErrorAction SilentlyContinue |
+        Where-Object { $_.Source -and $_.Source -notmatch '\\WindowsApps\\' } |
+        Select-Object -First 1
     if ($pythonCmd) { return $pythonCmd.Source }
-    
-    return Find-AppPath "Python" "python.exe" $commonPaths
+
+    $viaApp = Find-AppPath "Python" "python.exe" $roots
+    if ($viaApp -and (Test-Path -LiteralPath $viaApp -PathType Leaf)) { return $viaApp }
+    return $null
 }
 
 function Get-DownloadsFolder {
@@ -878,7 +887,7 @@ Log "`n=== Setting Python environment variables ===" "Cyan"
 
 $pythonExe = Find-PythonExe
 
-if ($pythonExe -and (Test-Path $pythonExe)) {
+if ($pythonExe -and (Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
     $pythonDir     = Split-Path $pythonExe
     $pythonScripts = Join-Path $pythonDir "Scripts"
     [System.Environment]::SetEnvironmentVariable("PYTHON_HOME", $pythonDir, "User")
@@ -1229,6 +1238,48 @@ if ($usaRestartNeeded) {
 }
 
 # -------------------------------------------------------
+# 7. Keep Google Drive running (restarts it within a minute if it ever exits)
+# -------------------------------------------------------
+Log "`n=== Keeping Google Drive running ===" "Cyan"
+try {
+    $gdDir = Join-Path $env:ProgramData "winsetup"
+    New-Item -ItemType Directory -Path $gdDir -Force | Out-Null
+    $gdScript = Join-Path $gdDir "keep-gdrive.ps1"
+    @'
+if (Get-Process -Name GoogleDriveFS -ErrorAction SilentlyContinue) { exit }
+$roots = @("$env:ProgramFiles\Google\Drive File Stream", "${env:ProgramFiles(x86)}\Google\Drive File Stream")
+$exe = $null
+foreach ($r in $roots) {
+    if (-not $exe -and (Test-Path -LiteralPath $r)) {
+        $exe = Get-ChildItem -LiteralPath $r -Filter "GoogleDriveFS.exe" -Recurse -File -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+    }
+}
+if ($exe) { Start-Process -FilePath $exe }
+'@ | Set-Content -Path $gdScript -Encoding UTF8
+
+    $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+    $conhost = "$env:SystemRoot\System32\conhost.exe"
+    if (Test-Path $conhost) {
+        # conhost --headless runs the check with no console window flashing every minute
+        $gdAction = New-ScheduledTaskAction -Execute $conhost -Argument "--headless `"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$gdScript`""
+    } else {
+        $gdAction = New-ScheduledTaskAction -Execute $psExe -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$gdScript`""
+    }
+    $gdTriggers = @(
+        (New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"),
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1))
+    )
+    $gdPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
+    $gdSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    Register-ScheduledTask -TaskName "KeepGoogleDriveRunning" -Action $gdAction -Trigger $gdTriggers -Principal $gdPrincipal -Settings $gdSettings -Force -ErrorAction Stop | Out-Null
+    Start-ScheduledTask -TaskName "KeepGoogleDriveRunning" -ErrorAction SilentlyContinue
+    Log "  applied: Google Drive watchdog task (checks every minute, restarts it if closed)" "Green"
+} catch {
+    Log "  FAILED to set up Google Drive watchdog: $($_.Exception.Message)" "Yellow"
+}
+
+# -------------------------------------------------------
 Log "`n=== All done! Log saved to: $LogFile ===" "Cyan"
 
 # Launch only newly installed apps (skip on re-runs / -NoLaunch)
@@ -1305,6 +1356,44 @@ if (Test-Path $publicDesktop) {
         $publicShortcuts | Remove-Item -Force -ErrorAction SilentlyContinue
         Log "  cleaned up Public Desktop: removed $($publicShortcuts.Count) shortcut(s)" "Green"
     }
+}
+
+# Unpin Store / Outlook / Mail / Edge. Win11 keeps these pins in the shell
+# (not as .lnk files), so ask the shell to run each app's own "Unpin from
+# taskbar" verb.
+$unpinNames = @("Microsoft Store", "Outlook", "Outlook (new)", "Outlook (classic)", "Mail", "Microsoft Edge")
+$unpinnedAny = $false
+try {
+    $shellApp = New-Object -ComObject Shell.Application
+    $appsFolder = $shellApp.NameSpace("shell:::{4234d49b-0245-4df3-b780-3893943456e1}")
+    foreach ($item in @($appsFolder.Items())) {
+        if ($unpinNames -contains $item.Name) {
+            $verb = @($item.Verbs()) | Where-Object { ($_.Name -replace '&', '') -match 'unpin from taskbar' } | Select-Object -First 1
+            if ($verb) {
+                $verb.DoIt()
+                $unpinnedAny = $true
+                Log "  unpinned from taskbar: $($item.Name)" "Green"
+            }
+        }
+    }
+    [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($shellApp)
+} catch {
+    Log "  taskbar unpin via shell failed: $($_.Exception.Message)" "Yellow"
+}
+# .lnk-based pins (older builds / classic Outlook)
+$lnkPins = Find-TaskbarPinsPath
+if ($lnkPins) {
+    Get-ChildItem $lnkPins -Filter "*.lnk" -ErrorAction SilentlyContinue |
+        Where-Object { $_.BaseName -match 'outlook|microsoft store|^store$|^mail$|edge' } |
+        ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue; Log "  removed taskbar pin: $($_.BaseName)" "Green"; $unpinnedAny = $true }
+}
+if ($unpinnedAny) {
+    try {
+        Stop-Process -Name explorer -Force -ErrorAction Stop
+        Start-Sleep -Seconds 2
+        Start-Process explorer -ErrorAction Stop
+        Log "  Explorer restarted to refresh the taskbar" "Gray"
+    } catch {}
 }
 
 # Remove all extra taskbar pins (keep only Brave, File Explorer, and PowerShell Admin)
