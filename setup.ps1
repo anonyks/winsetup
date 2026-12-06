@@ -1070,6 +1070,53 @@ try {
     Log "  Windows Update reboot task disable failed: $($_.Exception.Message)" "Yellow"
 }
 
+# Disable Windows Update entirely, plus every path to an automatic restart.
+# Policy values first (these are what Windows honors), then the services and
+# scheduled tasks so nothing wakes it back up.
+$null = SetReg $auPath "NoAutoUpdate" 1 "DWord" "Windows Update: automatic updates off"
+$null = SetReg $auPath "AUOptions" 1 "DWord" "Windows Update: never check/download/install"
+$null = SetReg $auPath "AlwaysAutoRebootAtScheduledTime" 0 "DWord" "Windows Update: no scheduled forced restart"
+$null = SetReg $auPath "AutoInstallMinorUpdates" 0 "DWord" "Windows Update: no silent minor installs"
+$null = SetReg "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate" "SetAutoRestartNotificationDisable" 1 "DWord" "Windows Update: no restart nag"
+$null = SetReg "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings" "UxOption" 1 "DWord" "Windows Update: restart option off" -Quiet
+
+foreach ($svcName in @("wuauserv", "UsoSvc")) {
+    try {
+        $svc = Get-Service -Name $svcName -ErrorAction SilentlyContinue
+        if (-not $svc) { Log "  service not found, skipping: $svcName" "Gray"; continue }
+        if ($svc.Status -ne 'Stopped') { Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue }
+        if ($svc.StartType -ne 'Disabled') {
+            Set-Service -Name $svcName -StartupType Disabled -ErrorAction Stop
+            Log "  disabled service: $svcName" "Green"
+        } else {
+            Log "  already disabled: service $svcName" "Gray"
+        }
+    } catch {
+        Log "  could not disable service $svcName : $($_.Exception.Message)" "Yellow"
+    }
+}
+
+# The Update Medic service re-enables Windows Update; it's protected, so go
+# through the registry and treat failure as harmless.
+$null = SetReg "HKLM:\SYSTEM\CurrentControlSet\Services\WaaSMedicSvc" "Start" 4 "DWord" "Update Medic service disabled" -Quiet
+
+foreach ($taskPath in @("\Microsoft\Windows\UpdateOrchestrator\", "\Microsoft\Windows\WindowsUpdate\")) {
+    try {
+        $tasks = @(Get-ScheduledTask -TaskPath $taskPath -ErrorAction SilentlyContinue | Where-Object { $_.State -ne 'Disabled' })
+        foreach ($t in $tasks) {
+            try {
+                $t | Disable-ScheduledTask -ErrorAction Stop | Out-Null
+                Log "  disabled task: $($t.TaskName)" "Green"
+            } catch {
+                Log "  could not disable task $($t.TaskName) (protected)" "Gray"
+            }
+        }
+        if ($tasks.Count -eq 0) { Log "  already disabled: tasks under $taskPath" "Gray" }
+    } catch {
+        Log "  task scan failed for $taskPath : $($_.Exception.Message)" "Yellow"
+    }
+}
+
 # Dark theme
 $themePath = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 if (SetReg $themePath "AppsUseLightTheme"    0 "DWord" "dark theme (apps)") { $explorerRestartNeeded = $true }
@@ -1118,6 +1165,67 @@ if ($explorerRestartNeeded) {
     }
 } else {
     Log "  no Explorer changes needed" "Gray"
+}
+
+# -------------------------------------------------------
+# 6. USA region, language, time zone and time sync
+# -------------------------------------------------------
+Log "`n=== Applying USA settings ===" "Cyan"
+
+$usaRestartNeeded = $false
+
+try {
+    Set-Culture en-US -ErrorAction Stop
+    Set-WinSystemLocale en-US -ErrorAction Stop
+    Set-WinHomeLocation -GeoId 244 -ErrorAction Stop
+    Set-WinUserLanguageList en-US -Force -ErrorAction Stop
+    Log "  applied: culture, system locale, home location and language set to en-US" "Green"
+    $usaRestartNeeded = $true
+} catch {
+    Log "  FAILED to set en-US region/language: $($_.Exception.Message)" "Yellow"
+}
+
+try {
+    if ((Get-TimeZone).Id -ne "Eastern Standard Time") {
+        Set-TimeZone -Id "Eastern Standard Time" -ErrorAction Stop
+        Log "  applied: time zone Eastern Standard Time" "Green"
+    } else {
+        Log "  already set: time zone Eastern Standard Time" "Gray"
+    }
+} catch {
+    Log "  FAILED to set time zone: $($_.Exception.Message)" "Yellow"
+}
+
+# Same international values for the current user and for the default/system
+# profile (login screen, new users).
+$intlValues = @{
+    "Locale"     = "00000409"
+    "LocaleName" = "en-US"
+    "iCountry"   = "1"
+    "sCountry"   = "United States"
+    "iMeasure"   = "1"
+    "sLanguage"  = "ENU"
+}
+foreach ($intlPath in @("HKCU:\Control Panel\International", "Registry::HKEY_USERS\.DEFAULT\Control Panel\International")) {
+    foreach ($name in $intlValues.Keys) {
+        $null = SetReg $intlPath $name $intlValues[$name] "String" "region $name ($($intlPath.Split('\')[0]))"
+    }
+}
+$null = SetReg "Registry::HKEY_USERS\.DEFAULT\Control Panel\International\Geo" "Nation" "244" "String" "default profile home location (US)"
+
+# Time sync
+try {
+    Set-Service -Name w32time -StartupType Automatic -ErrorAction Stop
+    & w32tm /config /manualpeerlist:"time.windows.com,0x8" /syncfromflags:manual /reliable:yes /update 2>&1 | Out-Null
+    Restart-Service -Name w32time -Force -ErrorAction Stop
+    & w32tm /resync /force 2>&1 | Out-Null
+    Log "  applied: time sync via time.windows.com" "Green"
+} catch {
+    Log "  time sync setup failed: $($_.Exception.Message)" "Yellow"
+}
+
+if ($usaRestartNeeded) {
+    Log "  note: restart the VM when convenient so the system locale fully applies" "Yellow"
 }
 
 # -------------------------------------------------------

@@ -9,6 +9,8 @@ One-shot PowerShell setup for a fresh Windows install.
 - Disables startup/background noise from OneDrive, Phone Link, Teams, Edge, and Copilot.
 - Cleans desktop shortcuts, Start pins, and taskbar clutter.
 - Enables dark theme, file extensions, fewer ads/suggestions, and lower telemetry.
+- Disables Windows Update (policies, services, scheduled tasks) and every automatic restart.
+- Sets region, language and keyboard to en-US, time zone to Eastern, and syncs the clock with time.windows.com (no forced restart).
 - Launches Brave, VS Code, Telegram, and Google Drive when new apps were installed.
 
 ---
