@@ -1226,7 +1226,8 @@ if ($usaRestartNeeded) {
 }
 
 # -------------------------------------------------------
-# 7. Keep Google Drive running (restarts it within a couple of minutes if it ever exits)
+# 7. Keep Google Drive running: if it stops for any reason (quit, crash,
+#    killed by anyone), it is started again within a few seconds.
 # -------------------------------------------------------
 Log "`n=== Keeping Google Drive running ===" "Cyan"
 try {
@@ -1234,40 +1235,67 @@ try {
     New-Item -ItemType Directory -Path $gdDir -Force | Out-Null
     $gdScript = Join-Path $gdDir "keep-gdrive.ps1"
     @'
-if (Get-Process -Name GoogleDriveFS -ErrorAction SilentlyContinue) { exit }
-# Never act during sign-in or early boot: wait for a settled desktop first.
-$up = (Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-if ($up.TotalMinutes -lt 5) { exit }
-if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { exit }
-if (Get-Process -Name runonce, userinit, LogonUI -ErrorAction SilentlyContinue) { exit }
-$roots = @("$env:ProgramFiles\Google\Drive File Stream", "${env:ProgramFiles(x86)}\Google\Drive File Stream")
-$exe = $null
-foreach ($r in $roots) {
-    if (-not $exe -and (Test-Path -LiteralPath $r)) {
-        $exe = Get-ChildItem -LiteralPath $r -Filter "GoogleDriveFS.exe" -Recurse -File -ErrorAction SilentlyContinue |
-            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+# Long-running guard: waits on Drive's process and restarts it the moment
+# it exits. Scheduled task re-launches this guard if the guard itself dies.
+function Find-DriveExe {
+    foreach ($r in @("$env:ProgramFiles\Google\Drive File Stream", "${env:ProgramFiles(x86)}\Google\Drive File Stream")) {
+        if (Test-Path -LiteralPath $r) {
+            $e = Get-ChildItem -LiteralPath $r -Filter "GoogleDriveFS.exe" -Recurse -File -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if ($e) { return $e }
+        }
     }
+    return $null
 }
-if ($exe) { Start-Process -FilePath $exe }
+function Test-DesktopReady {
+    # Never act during sign-in: wait for a settled desktop (the earlier
+    # black-screen hang happened while Windows was still signing in).
+    if (-not (Get-Process -Name explorer -ErrorAction SilentlyContinue)) { return $false }
+    if (Get-Process -Name runonce, userinit, LogonUI -ErrorAction SilentlyContinue) { return $false }
+    return $true
+}
+$restarts = New-Object System.Collections.Generic.List[datetime]
+while ($true) {
+    $p = Get-Process -Name GoogleDriveFS -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($p) {
+        try { $p.WaitForExit() } catch { Start-Sleep -Seconds 2 }
+        Start-Sleep -Seconds 2
+        continue
+    }
+    if (-not (Test-DesktopReady)) { Start-Sleep -Seconds 5; continue }
+    $exe = Find-DriveExe
+    if (-not $exe) { Start-Sleep -Seconds 60; continue }
+    # Back off if Drive keeps dying instantly (e.g. mid-update), so we never thrash the machine.
+    $cut = (Get-Date).AddMinutes(-5)
+    $restarts.RemoveAll({ param($t) $t -lt $cut }) | Out-Null
+    if ($restarts.Count -ge 6) { Start-Sleep -Seconds 60; continue }
+    $restarts.Add((Get-Date))
+    try { Start-Process -FilePath $exe -ErrorAction Stop } catch {}
+    Start-Sleep -Seconds 10
+}
 '@ | Set-Content -Path $gdScript -Encoding UTF8
 
     $psExe = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
     $conhost = "$env:SystemRoot\System32\conhost.exe"
     if (Test-Path $conhost) {
-        # conhost --headless runs the check with no console window flashing
+        # conhost --headless: no console window at all
         $gdAction = New-ScheduledTaskAction -Execute $conhost -Argument "--headless `"$psExe`" -NoProfile -ExecutionPolicy Bypass -File `"$gdScript`""
     } else {
         $gdAction = New-ScheduledTaskAction -Execute $psExe -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$gdScript`""
     }
+    $gdLogon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+    $gdLogon.Delay = "PT1M"
     $gdTriggers = @(
-        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Minutes 2))
+        $gdLogon,
+        (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1))
     )
     $gdPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
-    $gdSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    # IgnoreNew keeps exactly one guard running; the 1-minute trigger only revives it if it died. No time limit.
+    $gdSettings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName "KeepGoogleDriveRunning" -Action $gdAction -Trigger $gdTriggers -Principal $gdPrincipal -Settings $gdSettings -Force -ErrorAction Stop | Out-Null
-    Log "  applied: Google Drive watchdog task (checks every 2 minutes, never during sign-in, restarts it if closed)" "Green"
+    Log "  applied: Google Drive guard (restarts it within seconds if it stops; never acts during sign-in)" "Green"
 } catch {
-    Log "  FAILED to set up Google Drive watchdog: $($_.Exception.Message)" "Yellow"
+    Log "  FAILED to set up Google Drive guard: $($_.Exception.Message)" "Yellow"
 }
 
 # -------------------------------------------------------

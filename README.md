@@ -11,7 +11,7 @@ One-shot PowerShell setup for a fresh Windows install.
 - Enables dark theme, file extensions, fewer ads/suggestions, and lower telemetry.
 - Disables Windows Update (policies, services, scheduled tasks) and every automatic restart.
 - Sets region, language and keyboard to en-US, time zone to Eastern, and syncs the clock with time.windows.com (no forced restart).
-- Keeps Google Drive running: a hidden task restarts it within a couple of minutes if it ever closes (never during sign-in), and the script never kills it.
+- Keeps Google Drive running: if it stops for any reason it is started again within seconds (never during sign-in), and the script never kills it.
 - Unpins Store, Outlook, Mail, and Edge from the taskbar. Explorer is never restarted, so a remote session cannot be left on a black screen.
 - Stops Surfshark (processes and services) every 15 minutes with a SYSTEM scheduled task.
 - Launches Brave, VS Code, Telegram, and Google Drive when new apps were installed.
